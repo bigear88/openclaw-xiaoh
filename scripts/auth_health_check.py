@@ -130,23 +130,35 @@ def check_anthropic() -> tuple[bool, str]:
     if status == 200:
         return True, "API key 有效"
 
-    # 401 → 嘗試 refresh (for OAuth-based keys)
-    if status == 401 and REFRESH_SCRIPT.exists():
-        logger.info("Anthropic 401, 嘗試 refresh token...")
+    # 401 → 從 credentials.json 讀最新 token 並同步
+    if status == 401:
+        logger.info("Anthropic 401, 讀取 credentials.json 最新 token...")
         try:
-            subprocess.run(
-                [sys.executable, str(REFRESH_SCRIPT)],
-                timeout=60, check=True,
-                capture_output=True, text=True,
-            )
-            # refresh 後重新讀取（refresh_token.py 更新的是 credentials.json，
-            # 但 systemd service 用的是固定 API key，所以這裡主要針對 OAuth token 情境）
-            status2, detail2 = _call(api_key)
-            if status2 == 200:
-                return True, "API key 有效 (refresh 後)"
-            return False, f"Refresh 後仍失敗: HTTP {status2} - {detail2}"
+            creds_path = Path.home() / ".claude" / ".credentials.json"
+            if creds_path.exists():
+                with open(creds_path) as f:
+                    creds = json.load(f)
+                new_token = creds.get("claudeAiOauth", {}).get("accessToken", "")
+                if new_token and new_token != api_key:
+                    status2, detail2 = _call(new_token)
+                    if status2 == 200:
+                        # 觸發 refresh script 同步到 service + auth-profiles
+                        refresh_script = Path.home() / "openclaw-xiaoh" / "scripts" / "refresh_anthropic_token.py"
+                        if refresh_script.exists():
+                            try:
+                                subprocess.run(
+                                    ["python3", str(refresh_script)],
+                                    timeout=60, capture_output=True,
+                                )
+                            except Exception:
+                                pass
+                        return True, "API key 有效 (credentials.json)"
+                    return False, f"credentials.json token 也失敗: HTTP {status2}"
+                elif new_token == api_key:
+                    return False, "Token 相同但已失效, 需重新登入 Claude CLI"
+            return False, f"HTTP {status} - 無有效 token"
         except Exception as e:
-            return False, f"Refresh 失敗: {e}"
+            return False, f"讀取 credentials.json 失敗: {e}"
 
     # 其他錯誤但不是 auth 問題（如 429 rate limit, 529 overloaded）也算通過
     if status in (429, 529, 500, 502, 503):
@@ -231,22 +243,71 @@ def check_gmail() -> tuple[bool, str]:
 
 
 def check_gdrive() -> tuple[bool, str]:
-    """透過 rclone 檢查 Google Drive 存取。"""
+    """透過 Google Drive API 檢查存取權限。"""
+    token_path = Path.home() / "xiaohong" / "token.json"
+    if not token_path.exists():
+        return False, "token.json 不存在"
+
     try:
-        result = subprocess.run(
-            ["rclone", "lsd", "gdrive:", "--max-depth", "1"],
-            timeout=CHECK_TIMEOUT,
-            capture_output=True, text=True,
-        )
-        if result.returncode == 0:
-            return True, "rclone gdrive 正常"
-        return False, f"rclone 失敗 (rc={result.returncode}): {result.stderr[:200]}"
-    except FileNotFoundError:
-        return False, "rclone 未安裝"
-    except subprocess.TimeoutExpired:
-        return False, "rclone timeout"
+        with open(token_path) as f:
+            token_data = json.load(f)
     except Exception as e:
-        return False, f"rclone 錯誤: {e}"
+        return False, f"無法讀取 token.json: {e}"
+
+    scopes = token_data.get("scopes", [])
+    if not any("drive" in s for s in scopes):
+        return False, f"token.json 缺少 Drive scope"
+
+    access_token = token_data.get("token", "")
+    if not access_token:
+        return False, "token.json 無 access_token"
+
+    def _test_drive(token: str) -> tuple[int, str]:
+        req = urllib.request.Request(
+            "https://www.googleapis.com/drive/v3/about?fields=user",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=CHECK_TIMEOUT) as resp:
+                data = json.loads(resp.read())
+                email = data.get("user", {}).get("emailAddress", "?")
+                return resp.status, email
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8", errors="replace")[:200]
+
+    status, detail = _test_drive(access_token)
+    if status == 200:
+        return True, f"Drive 正常 ({detail})"
+
+    if status == 401:
+        refresh_token_str = token_data.get("refresh_token", "")
+        client_id = token_data.get("client_id", "")
+        client_secret = token_data.get("client_secret", "")
+        token_uri = token_data.get("token_uri", "https://oauth2.googleapis.com/token")
+        if refresh_token_str and client_id:
+            data = urllib.parse.urlencode({
+                "grant_type": "refresh_token",
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token_str,
+            }).encode()
+            req = urllib.request.Request(token_uri, data=data, method="POST",
+                                         headers={"Content-Type": "application/x-www-form-urlencoded"})
+            try:
+                with urllib.request.urlopen(req, timeout=CHECK_TIMEOUT) as resp:
+                    result = json.loads(resp.read())
+                new_token = result.get("access_token", "")
+                if new_token:
+                    token_data["token"] = new_token
+                    with open(token_path, "w") as f:
+                        json.dump(token_data, f)
+                    status2, detail2 = _test_drive(new_token)
+                    if status2 == 200:
+                        return True, f"Drive 正常 (refresh 後, {detail2})"
+            except Exception as e:
+                return False, f"Drive refresh 失敗: {e}"
+
+    return False, f"HTTP {status} - {detail}"
 
 
 def check_notion() -> tuple[bool, str]:
