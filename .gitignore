@@ -49,3 +49,4 @@ HEARTBEAT.md
 
 # Agent data
 accounting/
+heartbeat_*.txt
