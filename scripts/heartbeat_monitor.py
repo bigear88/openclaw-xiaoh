@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
-"""小虹秘書 — 互相監督心跳監控（HTTP API 版）
+"""小虹秘書 — 互相監督心跳監控（Telegram 頻道版）
 
-跨機器互相監測機制：
-  @curtisworker_bot ──POST──→ /api/heartbeat/worker  ──→ 小虹秘書記錄
-  小虹秘書           ──POST──→ worker_bot 的 API       ──→ worker 記錄
-  任一方心跳超過 10 分鐘 → 對方通知 Curtis
+偵測方式：
+  1. 日誌頻道：讀取 LOG_CHANNEL_ID 中的 heartbeat/curtisworker 訊息，解析 epoch
+  2. API 健檢：呼叫 worker bot token 的 getMe 確認 API 可達
+  3. 超過 10 分鐘未收到心跳 → 告警 Curtis
 
-功能：
-  1. 啟動時發送「上線」訊息 + 每日健檢報告
-  2. 每 2 分鐘 POST 心跳到 worker bot（如果有設定 URL）
-  3. 每 2 分鐘檢查 worker bot 最後心跳，超過 10 分鐘未更新則告警
-  4. 提供 HTTP API 讓 worker bot 回報心跳 + 查詢秘書狀態
-  5. 告警後 30 分鐘 cooldown，避免重複通知
+附加功能：
+  - 啟動時發送上線通知
+  - 每日 08:00 UTC+8 健檢報告
+  - HTTP API 供 dashboard 查詢狀態
 """
 
 import json
@@ -23,22 +21,26 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone, timedelta
-from pathlib import Path
 
 import psutil
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 import uvicorn
 
 # ── 設定 ──────────────────────────────────────────────────────────────
 
-BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+# 小虹秘書 bot（自己）
+SECRETARY_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
-# Worker bot 的心跳 API URL（worker 部署後設定）
-WORKER_HEARTBEAT_URL = os.environ.get("WORKER_HEARTBEAT_URL", "")
+# Worker bot
+WORKER_BOT_TOKEN = os.environ.get("WORKER_BOT_TOKEN", "")
 
-CHECK_INTERVAL = 120       # 每 2 分鐘
+# 日誌頻道
+LOG_CHANNEL_ID = int(os.environ.get("LOG_CHANNEL_ID", "-1003723094830"))
+
+# 時間參數
+CHECK_INTERVAL = 120       # 每 2 分鐘檢查
 STALE_THRESHOLD = 600      # 10 分鐘未更新視為離線
 ALERT_COOLDOWN = 1800      # 告警冷卻 30 分鐘
 
@@ -46,65 +48,20 @@ TZ_TAIPEI = timezone(timedelta(hours=8))
 
 # ── 狀態 ──────────────────────────────────────────────────────────────
 
-_worker_last_heartbeat = {
-    "epoch": 0.0,
-    "timestamp": "",
-    "service": "",
-    "status": "unknown",
-}
-_secretary_start_time = time.time()
+_worker_last_heartbeat = {"epoch": 0.0, "source": "", "message": ""}
+_worker_api_ok = False
 _last_alert_time = 0.0
 _peer_was_offline = False
+_secretary_start_time = time.time()
+_last_update_id = 0  # Telegram getUpdates offset
 
 # ── FastAPI ───────────────────────────────────────────────────────────
 
-app = FastAPI(title="小虹秘書 Heartbeat API", version="1.0")
-
-
-@app.post("/api/heartbeat/worker")
-async def receive_worker_heartbeat(request: Request):
-    """接收 @curtisworker_bot 的心跳"""
-    global _worker_last_heartbeat, _peer_was_offline, _last_alert_time
-
-    try:
-        data = await request.json()
-    except Exception:
-        data = {}
-
-    _worker_last_heartbeat = {
-        "epoch": time.time(),
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "service": data.get("service", "worker"),
-        "status": data.get("status", "alive"),
-        "extra": data,
-    }
-
-    # 如果之前是離線狀態，發送恢復通知
-    if _peer_was_offline:
-        send_telegram(
-            f"[小虹秘書] @curtisworker_bot 已恢復上線\n"
-            f"時間: {now_taipei()}"
-        )
-        _peer_was_offline = False
-
-    return {"ok": True, "received_at": _worker_last_heartbeat["timestamp"]}
-
-
-@app.get("/api/heartbeat/secretary")
-async def get_secretary_heartbeat():
-    """讓 @curtisworker_bot 查詢小虹秘書的心跳"""
-    return {
-        "service": "xiaohong-secretary",
-        "status": "alive",
-        "epoch": time.time(),
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "uptime_sec": int(time.time() - _secretary_start_time),
-    }
+app = FastAPI(title="小虹秘書 Heartbeat", version="2.0")
 
 
 @app.get("/api/heartbeat/status")
 async def heartbeat_status():
-    """查詢雙方心跳狀態"""
     worker_age = time.time() - _worker_last_heartbeat["epoch"] if _worker_last_heartbeat["epoch"] > 0 else -1
     return {
         "secretary": {
@@ -115,27 +72,38 @@ async def heartbeat_status():
             "last_heartbeat": _worker_last_heartbeat,
             "age_sec": round(worker_age, 1) if worker_age >= 0 else None,
             "online": worker_age < STALE_THRESHOLD if worker_age >= 0 else False,
+            "api_reachable": _worker_api_ok,
         },
         "config": {
             "check_interval": CHECK_INTERVAL,
             "stale_threshold": STALE_THRESHOLD,
-            "alert_cooldown": ALERT_COOLDOWN,
+            "log_channel_id": LOG_CHANNEL_ID,
         },
     }
 
 
-# ── 工具函式 ──────────────────────────────────────────────────────────
+@app.get("/api/heartbeat/secretary")
+async def secretary_heartbeat():
+    return {
+        "service": "xiaohong-secretary",
+        "status": "alive",
+        "epoch": time.time(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "uptime_sec": int(time.time() - _secretary_start_time),
+    }
+
+
+# ── Telegram 工具 ────────────────────────────────────────────────────
 
 def now_taipei() -> str:
     return datetime.now(TZ_TAIPEI).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def send_telegram(text: str):
-    if not BOT_TOKEN or not CHAT_ID:
+    if not SECRETARY_BOT_TOKEN or not CHAT_ID:
         print(f"[{now_taipei()}] No bot config, skip send")
         return
-
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    url = f"https://api.telegram.org/bot{SECRETARY_BOT_TOKEN}/sendMessage"
     for parse_mode in ("HTML", None):
         params = {"chat_id": CHAT_ID, "text": text}
         if parse_mode:
@@ -156,42 +124,143 @@ def send_telegram(text: str):
             return
 
 
-def send_heartbeat_to_worker():
-    """POST 心跳到 worker bot"""
-    if not WORKER_HEARTBEAT_URL:
+# ── 偵測方式 1: 日誌頻道監聽 ──────────────────────────────────────────
+
+def poll_log_channel():
+    """讀取日誌頻道中的 heartbeat/curtisworker 訊息"""
+    global _last_update_id, _worker_last_heartbeat, _peer_was_offline
+
+    if not SECRETARY_BOT_TOKEN:
         return
+
+    url = f"https://api.telegram.org/bot{SECRETARY_BOT_TOKEN}/getUpdates"
+    params = {
+        "offset": _last_update_id + 1,
+        "timeout": 0,
+        "allowed_updates": json.dumps(["channel_post"]),
+    }
+
     try:
-        data = json.dumps({
-            "service": "xiaohong-secretary",
-            "epoch": time.time(),
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "status": "alive",
-        }).encode()
-        req = urllib.request.Request(
-            WORKER_HEARTBEAT_URL,
-            data=data,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=10):
-            pass
+        data = urllib.parse.urlencode(params).encode()
+        req = urllib.request.Request(url, data=data, method="POST")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            result = json.loads(resp.read())
     except Exception as e:
-        print(f"[{now_taipei()}] Send heartbeat to worker failed: {e}")
+        print(f"[{now_taipei()}] getUpdates error: {e}")
+        return
+
+    if not result.get("ok"):
+        return
+
+    for update in result.get("result", []):
+        _last_update_id = max(_last_update_id, update["update_id"])
+
+        # 只處理日誌頻道的訊息
+        post = update.get("channel_post")
+        if not post:
+            continue
+
+        chat_id = post.get("chat", {}).get("id", 0)
+        if chat_id != LOG_CHANNEL_ID:
+            continue
+
+        text = post.get("text", "")
+        if not text:
+            continue
+
+        # 篩選 heartbeat / curtisworker 相關訊息
+        text_lower = text.lower()
+        is_heartbeat = any(kw in text_lower for kw in [
+            "heartbeat", "curtisworker", "worker_bot", "做工仔人",
+            "pong", "alive", "心跳",
+        ])
+
+        if not is_heartbeat:
+            continue
+
+        # 嘗試解析 epoch
+        epoch = _extract_epoch(text)
+        if epoch is None:
+            epoch = post.get("date", time.time())
+
+        _worker_last_heartbeat = {
+            "epoch": epoch,
+            "source": "log_channel",
+            "message": text[:200],
+            "raw_date": post.get("date", 0),
+        }
+
+        # 恢復通知
+        if _peer_was_offline:
+            send_telegram(
+                f"[小虹秘書] @curtisworker_bot 已恢復上線\n"
+                f"來源: 日誌頻道\n"
+                f"時間: {now_taipei()}"
+            )
+            _peer_was_offline = False
+
+        print(f"[{now_taipei()}] Worker heartbeat received via channel: {text[:80]}")
 
 
-def check_worker():
-    """檢查 worker bot 心跳"""
+def _extract_epoch(text: str) -> float | None:
+    """從訊息中提取 epoch 數值"""
+    import re
+
+    # 匹配 epoch:1234567890 或 "epoch": 1234567890
+    m = re.search(r'epoch["\s:]*(\d{10,13})', text)
+    if m:
+        val = int(m.group(1))
+        if val > 1e12:
+            val /= 1000  # milliseconds -> seconds
+        return float(val)
+
+    # 匹配 JSON 中的 epoch
+    try:
+        data = json.loads(text)
+        if "epoch" in data:
+            return float(data["epoch"])
+    except (json.JSONDecodeError, ValueError):
+        pass
+
+    return None
+
+
+# ── 偵測方式 2: API 健檢 ─────────────────────────────────────────────
+
+def check_worker_api():
+    """呼叫 worker bot token 的 getMe 確認 API 可達"""
+    global _worker_api_ok
+
+    if not WORKER_BOT_TOKEN:
+        _worker_api_ok = False
+        return
+
+    url = f"https://api.telegram.org/bot{WORKER_BOT_TOKEN}/getMe"
+    try:
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            result = json.loads(resp.read())
+            _worker_api_ok = result.get("ok", False)
+    except Exception:
+        _worker_api_ok = False
+
+
+# ── 心跳超時檢查 ─────────────────────────────────────────────────────
+
+def check_worker_stale():
+    """檢查 worker 心跳是否超時"""
     global _last_alert_time, _peer_was_offline
 
     if _worker_last_heartbeat["epoch"] == 0:
-        # worker 從未回報 — 可能還沒部署
-        now = time.time()
-        # 啟動後 5 分鐘才開始告警，給 worker 時間連線
-        if now - _secretary_start_time < 300:
+        # 從未收到心跳 — 啟動後 5 分鐘才開始告警
+        if time.time() - _secretary_start_time < 300:
             return
+        now = time.time()
         if now - _last_alert_time > ALERT_COOLDOWN and not _peer_was_offline:
+            api_status = "API 可達" if _worker_api_ok else "API 不可達"
             send_telegram(
                 f"[小虹秘書] @curtisworker_bot 尚未回報心跳\n"
+                f"API 健檢: {api_status}\n"
                 f"時間: {now_taipei()}"
             )
             _last_alert_time = now
@@ -207,9 +276,12 @@ def check_worker():
             last_seen = datetime.fromtimestamp(
                 _worker_last_heartbeat["epoch"], TZ_TAIPEI
             ).strftime("%H:%M:%S")
+            api_status = "API 可達" if _worker_api_ok else "API 不可達"
             send_telegram(
                 f"[小虹秘書] @curtisworker_bot 可能離線！\n"
                 f"最後心跳: {last_seen} ({age_min:.0f} 分鐘前)\n"
+                f"來源: {_worker_last_heartbeat.get('source', '?')}\n"
+                f"API 健檢: {api_status}\n"
                 f"閾值: {STALE_THRESHOLD // 60} 分鐘\n"
                 f"時間: {now_taipei()}"
             )
@@ -217,25 +289,27 @@ def check_worker():
             _peer_was_offline = True
 
 
+# ── 啟動 & 每日報告 ──────────────────────────────────────────────────
+
 def send_startup_message():
+    import platform
     cpu = psutil.cpu_percent(interval=0.5)
     mem = psutil.virtual_memory()
     disk = psutil.disk_usage("/")
     load1, load5, load15 = psutil.getloadavg()
 
-    import platform
     msg = (
         f"<b>[小虹秘書] 上線通知</b>\n"
         f"時間: {now_taipei()}\n"
         f"主機: {platform.node()}\n\n"
-        f"<b>系統狀態:</b>\n"
+        f"<b>系統:</b>\n"
         f"  CPU: {cpu}% | Load: {load1:.1f}/{load5:.1f}/{load15:.1f}\n"
         f"  RAM: {mem.used/(1024**3):.1f}/{mem.total/(1024**3):.1f} GB ({mem.percent}%)\n"
         f"  Disk: {disk.used/(1024**3):.1f}/{disk.total/(1024**3):.1f} GB ({disk.percent}%)\n\n"
-        f"<b>心跳 API:</b>\n"
-        f"  Worker POST: http://VM_IP:8765/api/heartbeat/worker\n"
-        f"  Secretary GET: http://VM_IP:8765/api/heartbeat/secretary\n"
-        f"  狀態: http://VM_IP:8765/api/heartbeat/status"
+        f"<b>監控模式:</b>\n"
+        f"  日誌頻道: {LOG_CHANNEL_ID}\n"
+        f"  Worker API: {'已設定' if WORKER_BOT_TOKEN else '未設定'}\n"
+        f"  檢查間隔: {CHECK_INTERVAL}s | 超時: {STALE_THRESHOLD//60}min"
     )
     send_telegram(msg)
 
@@ -284,6 +358,7 @@ def run_daily_health_report():
         peer_status = f"正常 ({worker_age/60:.0f}m ago)" if worker_age < STALE_THRESHOLD else f"離線 ({worker_age/60:.0f}m ago)"
     else:
         peer_status = "未連線"
+    api_status = "可達" if _worker_api_ok else "不可達"
 
     msg = (
         f"<b>[小虹秘書] 每日健檢報告</b>\n"
@@ -294,7 +369,8 @@ def run_daily_health_report():
         f"  Disk: {disk.percent}% ({disk.used/(1024**3):.1f}/{disk.total/(1024**3):.1f} GB)\n\n"
         f"<b>Services:</b>\n" + "\n".join(svc_lines) + "\n\n"
         f"<b>Timers:</b>\n" + "\n".join(tmr_lines) + "\n\n"
-        f"<b>Worker Bot:</b> {peer_status}"
+        f"<b>Worker Bot:</b> {peer_status}\n"
+        f"<b>Worker API:</b> {api_status}"
     )
     send_telegram(msg)
 
@@ -302,19 +378,23 @@ def run_daily_health_report():
 # ── 背景監控迴圈 ──────────────────────────────────────────────────────
 
 def monitor_loop():
-    """背景執行的監控迴圈"""
-    # 等 FastAPI 啟動
     time.sleep(3)
-
     send_startup_message()
 
     last_daily_report_date = ""
 
     while True:
         try:
-            send_heartbeat_to_worker()
-            check_worker()
+            # 1. 讀取日誌頻道
+            poll_log_channel()
 
+            # 2. API 健檢
+            check_worker_api()
+
+            # 3. 超時檢查
+            check_worker_stale()
+
+            # 4. 每日報告 (08:00 UTC+8)
             now = datetime.now(TZ_TAIPEI)
             today = now.strftime("%Y-%m-%d")
             if now.hour == 8 and now.minute < 3 and today != last_daily_report_date:
@@ -326,8 +406,6 @@ def monitor_loop():
 
         time.sleep(CHECK_INTERVAL)
 
-
-# ── 啟動 ──────────────────────────────────────────────────────────────
 
 @app.on_event("startup")
 async def startup():
