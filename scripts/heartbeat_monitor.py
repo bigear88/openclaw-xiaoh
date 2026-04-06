@@ -124,6 +124,37 @@ def send_telegram(text: str):
             return
 
 
+# ── 小虹秘書心跳發送 ──────────────────────────────────────────────────
+
+def send_secretary_heartbeat():
+    """發送小虹秘書的心跳到 BOT日誌頻道"""
+    if not SECRETARY_BOT_TOKEN:
+        return
+
+    now = datetime.now(TZ_TAIPEI)
+    epoch = int(time.time())
+    uptime = int(time.time() - _secretary_start_time)
+
+    text = (
+        f"heartbeat|curtisopenclaw|{now.strftime('%Y-%m-%d %H:%M:%S')}"
+        f"|epoch={epoch}|uptime={uptime}s"
+    )
+
+    url = f"https://api.telegram.org/bot{SECRETARY_BOT_TOKEN}/sendMessage"
+    params = {
+        "chat_id": str(LOG_CHANNEL_ID),
+        "text": text,
+        "disable_notification": True,
+    }
+    data = urllib.parse.urlencode(params).encode()
+    try:
+        req = urllib.request.Request(url, data=data, method="POST")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            pass
+    except Exception as e:
+        print(f"[{now_taipei()}] Send heartbeat to log channel failed: {e}")
+
+
 # ── 偵測方式 1: 日誌頻道監聽 ──────────────────────────────────────────
 
 def poll_log_channel():
@@ -385,6 +416,9 @@ def monitor_loop():
 
     while True:
         try:
+            # 0. 發送自己的心跳到日誌頻道
+            send_secretary_heartbeat()
+
             # 1. 讀取日誌頻道
             poll_log_channel()
 
