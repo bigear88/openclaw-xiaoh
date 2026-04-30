@@ -320,6 +320,54 @@ def check_worker_stale():
             _peer_was_offline = True
 
 
+# ── Credentials 新鮮度檢查 ────────────────────────────────────────────
+
+CREDENTIALS_PATH = Path.home() / ".claude" / ".credentials.json"
+CREDENTIALS_STALE_SEC = 600  # 10 分鐘
+
+def check_credentials_freshness():
+    """檢查 credentials.json mtime，超過 10 分鐘就主動 pull"""
+    if not CREDENTIALS_PATH.exists():
+        return
+
+    mtime = CREDENTIALS_PATH.stat().st_mtime
+    age = time.time() - mtime
+
+    if age > CREDENTIALS_STALE_SEC:
+        try:
+            import sys as _sys
+            _sys.path.insert(0, str(Path.home() / "openclaw-xiaoh" / "scripts"))
+            from claude_oauth_sync import pull_credentials_now
+            ok, msg = pull_credentials_now()
+            result = "ok" if ok else "fail"
+            log_msg = f"pull_credentials_now {result}: {msg[:100]}"
+            print(f"[{now_taipei()}] {log_msg}")
+
+            # 回報到 BOT 日誌頻道
+            send_to_log_channel(f"credentials_sync|{result}|{now_taipei()}|{msg[:80]}")
+        except Exception as e:
+            print(f"[{now_taipei()}] credentials pull error: {e}")
+
+
+def send_to_log_channel(text: str):
+    """發送訊息到 BOT 日誌頻道"""
+    if not SECRETARY_BOT_TOKEN:
+        return
+    url = f"https://api.telegram.org/bot{SECRETARY_BOT_TOKEN}/sendMessage"
+    params = {
+        "chat_id": str(LOG_CHANNEL_ID),
+        "text": text,
+        "disable_notification": True,
+    }
+    data = urllib.parse.urlencode(params).encode()
+    try:
+        req = urllib.request.Request(url, data=data, method="POST")
+        with urllib.request.urlopen(req, timeout=10):
+            pass
+    except Exception:
+        pass
+
+
 # ── 啟動 & 每日報告 ──────────────────────────────────────────────────
 
 def send_startup_message():
@@ -428,7 +476,10 @@ def monitor_loop():
             # 3. 超時檢查
             check_worker_stale()
 
-            # 4. 每日報告 (08:00 UTC+8)
+            # 4. credentials.json mtime 檢查
+            check_credentials_freshness()
+
+            # 5. 每日報告 (08:00 UTC+8)
             now = datetime.now(TZ_TAIPEI)
             today = now.strftime("%Y-%m-%d")
             if now.hour == 8 and now.minute < 3 and today != last_daily_report_date:

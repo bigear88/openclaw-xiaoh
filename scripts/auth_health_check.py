@@ -130,10 +130,17 @@ def check_anthropic() -> tuple[bool, str]:
     if status == 200:
         return True, "API key 有效"
 
-    # 401 → 從 credentials.json 讀最新 token 並同步
+    # 401 → 先從 GDrive 拉最新 credentials，再讀取 token 並同步
     if status == 401:
-        logger.info("Anthropic 401, 讀取 credentials.json 最新 token...")
+        logger.info("Anthropic 401, 從 GDrive 拉取最新 credentials...")
         try:
+            # Step 1: 呼叫 pull 腳本從 GDrive 同步最新 credentials
+            sys.path.insert(0, str(Path.home() / "openclaw-xiaoh" / "scripts"))
+            from claude_oauth_sync import pull_credentials_now
+            pull_ok, pull_msg = pull_credentials_now()
+            logger.info(f"pull_credentials_now: {'ok' if pull_ok else 'fail'} - {pull_msg}")
+
+            # Step 2: 讀取 credentials.json
             creds_path = Path.home() / ".claude" / ".credentials.json"
             if creds_path.exists():
                 with open(creds_path) as f:
@@ -142,7 +149,7 @@ def check_anthropic() -> tuple[bool, str]:
                 if new_token and new_token != api_key:
                     status2, detail2 = _call(new_token)
                     if status2 == 200:
-                        # 觸發 refresh script 同步到 service + auth-profiles
+                        # 同步到 service + auth-profiles
                         refresh_script = Path.home() / "openclaw-xiaoh" / "scripts" / "refresh_anthropic_token.py"
                         if refresh_script.exists():
                             try:
@@ -152,13 +159,13 @@ def check_anthropic() -> tuple[bool, str]:
                                 )
                             except Exception:
                                 pass
-                        return True, "API key 有效 (credentials.json)"
-                    return False, f"credentials.json token 也失敗: HTTP {status2}"
+                        return True, "API key 有效 (GDrive pull)"
+                    return False, f"pull 後 token 仍失敗: HTTP {status2}"
                 elif new_token == api_key:
-                    return False, "Token 相同但已失效, 需重新登入 Claude CLI"
+                    return False, "Token 相同但已失效, 需等待 Windows 端刷新"
             return False, f"HTTP {status} - 無有效 token"
         except Exception as e:
-            return False, f"讀取 credentials.json 失敗: {e}"
+            return False, f"credentials pull/讀取失敗: {e}"
 
     # 其他錯誤但不是 auth 問題（如 429 rate limit, 529 overloaded）也算通過
     if status in (429, 529, 500, 502, 503):
